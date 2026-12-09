@@ -39,8 +39,11 @@ The position is stored in `variableS.txt` (season), `variableEP.txt` (episode), 
 */30 * * * * cd /path/to/SaoScreen && .venv/bin/python saoscreen.py post >> bot.log 2>&1
 ```
 
-## API tiers
+## Backends (`X_BACKEND` in `.env`)
 
-- **Free**: posting screenshots works. Updating the bio uses a v1.1 endpoint that may be refused;
-  the bot then only prints a warning and keeps posting.
-- **Reading mentions** (`reply`) is not included in the Free tier: it needs a paid access level.
+- **`twikit`** (free): uses the `auth_token` and `ct0` cookies of the bot account, logged in on
+  x.com (browser DevTools > Cookies). Not an official API: it is against X's automation rules,
+  the account can be locked or suspended, and it can break when X changes its website.
+  `reply` is disabled with this backend. Check with `saoscreen.py whoami`.
+- **`api`** (official): X API v2, pay-per-use credits on developer.x.com (about $0.015 per post).
+  Updating the bio uses a v1.1 endpoint that may be refused; the bot then only prints a warning.

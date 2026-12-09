@@ -1,14 +1,20 @@
-"""SAO Screenshots bot for X (ex-Twitter), using the X API v2.
+"""SAO Screenshots bot for X (ex-Twitter).
+
+Two backends, picked with X_BACKEND in .env:
+    api     official X API v2 (needs paid credits)
+    twikit  logged-in web session cookies, free but against X's automation rules
 
 Usage:
     python saoscreen.py post      # post the next screenshot (run every 30 min via cron)
-    python saoscreen.py reply     # answer mentions containing #mysaocharacter
+    python saoscreen.py reply     # answer mentions containing #mysaocharacter (api only)
     python saoscreen.py status    # show the current position, without posting
+    python saoscreen.py whoami    # check the credentials, without posting
 
 Credentials are read from a .env file next to this script (see .env.example).
 """
 
 import argparse
+import asyncio
 import mimetypes
 import os
 import random
@@ -43,9 +49,8 @@ SEASON_BREAKS = {
 # X API
 # --------------------------------------------------------------------------- #
 
-def load_credentials():
+def load_credentials(keys):
     load_dotenv(BASE_DIR / ".env")
-    keys = ("X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")
     creds = {k: os.getenv(k) for k in keys}
     missing = [k for k, v in creds.items() if not v]
     if missing:
@@ -53,9 +58,25 @@ def load_credentials():
     return creds
 
 
+def make_bot():
+    load_dotenv(BASE_DIR / ".env")
+    backend = (os.getenv("X_BACKEND") or "api").strip().lower()
+    if backend == "twikit":
+        return TwikitBot()
+    if backend == "api":
+        return XBot()
+    sys.exit(f"Unknown X_BACKEND '{backend}' (use 'api' or 'twikit')")
+
+
 class XBot:
+    """Official X API v2 (OAuth 1.0a user context)."""
+
+    name = "api"
+
     def __init__(self):
-        c = load_credentials()
+        c = load_credentials(
+            ("X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")
+        )
         self.client = tweepy.Client(
             consumer_key=c["X_API_KEY"],
             consumer_secret=c["X_API_SECRET"],
@@ -100,6 +121,59 @@ class XBot:
         except tweepy.TweepyException as exc:
             # Profile update is a v1.1 endpoint that some API tiers don't include.
             print(f"Warning: could not update bio ({exc})")
+
+    def whoami(self):
+        me = self.client.get_me().data
+        return me.username, me.id
+
+
+class TwikitBot:
+    """X web session through twikit, using the auth_token and ct0 browser cookies.
+
+    Same methods as XBot. Not an official API: it can break when X changes its site,
+    and X may lock or suspend accounts automated this way.
+    """
+
+    name = "twikit"
+    PROFILE_URL = "https://x.com/i/api/1.1/account/update_profile.json"
+
+    def __init__(self):
+        import twikit  # only needed for this backend
+
+        c = load_credentials(("X_AUTH_TOKEN", "X_CT0"))
+        self.client = twikit.Client("en-US")
+        self.client.set_cookies({"auth_token": c["X_AUTH_TOKEN"], "ct0": c["X_CT0"]})
+        self.loop = asyncio.new_event_loop()
+
+    def _run(self, coro):
+        return self.loop.run_until_complete(coro)
+
+    def tweet(self, text=None, image=None, reply_to=None):
+        async def go():
+            media_ids = [await self.client.upload_media(str(image))] if image else None
+            t = await self.client.create_tweet(
+                text=text or "", media_ids=media_ids, reply_to=reply_to
+            )
+            return t.id
+        return self._run(go())
+
+    def update_bio(self, description):
+        # twikit has no helper for this: call the endpoint the website itself uses.
+        async def go():
+            # pylint: disable=protected-access
+            headers = dict(self.client._base_headers)
+            headers["content-type"] = "application/x-www-form-urlencoded"
+            await self.client.post(
+                self.PROFILE_URL, data={"description": description}, headers=headers
+            )
+        try:
+            self._run(go())
+        except Exception as exc:  # pylint: disable=broad-except
+            print(f"Warning: could not update bio ({exc})")
+
+    def whoami(self):
+        me = self._run(self.client.user())
+        return me.screen_name, me.id
 
 
 # --------------------------------------------------------------------------- #
@@ -176,7 +250,7 @@ def cmd_post(args):
     if args.dry_run:
         return
 
-    bot = XBot()
+    bot = make_bot()
     tweet_id = bot.tweet(image=path)
     print(f"Posted tweet {tweet_id}")
 
@@ -188,7 +262,9 @@ def cmd_post(args):
 
 
 def cmd_reply(args):
-    bot = XBot()
+    bot = make_bot()
+    if bot.name != "api":
+        sys.exit("reply only works with X_BACKEND=api (kept off with twikit to limit risk)")
     me = bot.client.get_me().data
     since_id = LAST_SEEN_FILE.read_text().strip() if LAST_SEEN_FILE.is_file() else None
 
@@ -219,6 +295,12 @@ def cmd_status(_args):
     print(f"Bio: {bio_for(st)}")
 
 
+def cmd_whoami(_args):
+    bot = make_bot()
+    username, user_id = bot.whoami()
+    print(f"Backend {bot.name}: connected as @{username} ({user_id})")
+
+
 def main():
     parser = argparse.ArgumentParser(description="SAO Screenshots X bot")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -233,6 +315,7 @@ def main():
     p_reply.set_defaults(func=cmd_reply)
 
     sub.add_parser("status", help="show the current position").set_defaults(func=cmd_status)
+    sub.add_parser("whoami", help="check the credentials").set_defaults(func=cmd_whoami)
 
     args = parser.parse_args()
     args.func(args)
