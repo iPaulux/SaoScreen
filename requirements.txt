@@ -2,3 +2,5 @@ tweepy>=4.14
 requests>=2.31
 python-dotenv>=1.0
 twikit>=2.3
+XClientTransaction>=1.0.3
+beautifulsoup4>=4.12

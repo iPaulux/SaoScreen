@@ -127,6 +127,38 @@ class XBot:
         return me.username, me.id
 
 
+class _TransactionIdGenerator:
+    """Stand-in for twikit's X-Client-Transaction-Id generator.
+
+    twikit 2.3.3 (unmaintained) can't parse X's current pages anymore
+    ("Couldn't get KEY_BYTE indices"). XClientTransaction is the maintained library it
+    was copied from. It must read the logged-in home page: logged-out visitors get a
+    new site that has none of the data it needs.
+    """
+
+    def __init__(self, cookies):
+        import bs4
+        from x_client_transaction import ClientTransaction
+        from x_client_transaction.utils import (
+            generate_headers, get_ondemand_file_url, handle_x_migration,
+        )
+
+        session = requests.Session()
+        session.headers = generate_headers()
+        for name, value in cookies.items():
+            session.cookies.set(name, value, domain=".x.com")
+        home = handle_x_migration(session)
+        ondemand = session.get(get_ondemand_file_url(response=home), timeout=30)
+        self._ct = ClientTransaction(
+            home_page_response=home,
+            ondemand_file_response=bs4.BeautifulSoup(ondemand.content, "html.parser"),
+        )
+        self.home_page_response = home  # twikit only checks that this is set
+
+    def generate_transaction_id(self, method, path):
+        return self._ct.generate_transaction_id(method=method, path=path)
+
+
 class TwikitBot:
     """X web session through twikit, using the auth_token and ct0 browser cookies.
 
@@ -141,20 +173,29 @@ class TwikitBot:
         import twikit  # only needed for this backend
 
         c = load_credentials(("X_AUTH_TOKEN", "X_CT0"))
+        cookies = {"auth_token": c["X_AUTH_TOKEN"], "ct0": c["X_CT0"]}
         self.client = twikit.Client("en-US")
-        self.client.set_cookies({"auth_token": c["X_AUTH_TOKEN"], "ct0": c["X_CT0"]})
+        self.client.set_cookies(cookies)
+        self.client.client_transaction = _TransactionIdGenerator(cookies)
         self.loop = asyncio.new_event_loop()
 
     def _run(self, coro):
         return self.loop.run_until_complete(coro)
 
     def tweet(self, text=None, image=None, reply_to=None):
+        # Calls twikit's raw GraphQL request instead of Client.create_tweet: that one
+        # posts, then crashes while parsing the author (X dropped fields twikit expects),
+        # which would make the bot post the same screenshot again next time.
         async def go():
-            media_ids = [await self.client.upload_media(str(image))] if image else None
-            t = await self.client.create_tweet(
-                text=text or "", media_ids=media_ids, reply_to=reply_to
+            media_ids = [await self.client.upload_media(str(image))] if image else []
+            media = [{"media_id": m, "tagged_users": []} for m in media_ids]
+            response, _ = await self.client.gql.create_tweet(
+                False, text or "", media, None, reply_to, None, None, False,
+                None, None, None,
             )
-            return t.id
+            if response.get("errors"):
+                raise RuntimeError(f"Could not tweet: {response['errors'][0]}")
+            return response["data"]["create_tweet"]["tweet_results"]["result"]["rest_id"]
         return self._run(go())
 
     def update_bio(self, description):
@@ -172,8 +213,9 @@ class TwikitBot:
             print(f"Warning: could not update bio ({exc})")
 
     def whoami(self):
-        me = self._run(self.client.user())
-        return me.screen_name, me.id
+        # Raw settings request: twikit's User parsing breaks on X's current data.
+        settings, _ = self._run(self.client.v11.settings())
+        return settings["screen_name"], "-"
 
 
 # --------------------------------------------------------------------------- #
