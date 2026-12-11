@@ -1,8 +1,21 @@
+# secrets
 .env
+
+# Python
 .venv/
 __pycache__/
-screen/ep*/
-screen/temp/
-screen/test/
+
+# screenshots (14 GB, kept on the server only)
+screen/
+
+# bot state, rewritten at every post
+variableI.txt
+variableE.txt
+variableEP.txt
+variableS.txt
+last_seen_id.txt
 last_bio.txt
 last_posted.txt
+
+# macOS
+.DS_Store

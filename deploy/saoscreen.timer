@@ -1,0 +1,10 @@
+[Unit]
+Description=Post an SAO screenshot every 30 minutes
+
+[Timer]
+OnCalendar=*:00,30
+Persistent=false
+RandomizedDelaySec=180
+
+[Install]
+WantedBy=timers.target

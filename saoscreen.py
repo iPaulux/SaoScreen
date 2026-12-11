@@ -141,7 +141,7 @@ class XBot:
         return me.username, me.id
 
 
-class _TransactionIdGenerator:
+class _TransactionIdGenerator:  # pylint: disable=too-few-public-methods
     """Stand-in for twikit's X-Client-Transaction-Id generator.
 
     twikit 2.3.3 (unmaintained) can't parse X's current pages anymore
@@ -243,8 +243,9 @@ class TwikitBot:
 # State (kept in the original variable*.txt files)
 # --------------------------------------------------------------------------- #
 
-def read_int(name):
-    return int((BASE_DIR / name).read_text().strip())
+def read_int(name, default):
+    path = BASE_DIR / name
+    return int(path.read_text().strip()) if path.is_file() else default
 
 
 def write_int(name, value):
@@ -261,10 +262,11 @@ def season_of(e):
 
 
 def load_state():
+    # Not in git: they change at every post. Missing files mean "start from ep1/0".
     # variableEP/variableS are derived from e, they are only written for reference.
     return {
-        "i": read_int("variableI.txt"),  # screenshot number inside the episode folder
-        "e": read_int("variableE.txt"),  # episode folder (screen/ep<e>)
+        "i": read_int("variableI.txt", 0),  # screenshot number inside the episode folder
+        "e": read_int("variableE.txt", 1),  # episode folder (screen/ep<e>)
     }
 
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=SAO Screenshots - post next screenshot on X
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=saoscreen
+Group=saoscreen
+WorkingDirectory=/opt/saoscreen
+ExecStart=/opt/saoscreen/.venv/bin/python /opt/saoscreen/saoscreen.py post
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/saoscreen
+PrivateTmp=true
