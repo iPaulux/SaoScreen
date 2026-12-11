@@ -4,3 +4,4 @@ python-dotenv>=1.0
 twikit>=2.3
 XClientTransaction>=1.0.3
 beautifulsoup4>=4.12
+pillow>=10

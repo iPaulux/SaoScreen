@@ -4,3 +4,5 @@ __pycache__/
 screen/ep*/
 screen/temp/
 screen/test/
+last_bio.txt
+last_posted.txt

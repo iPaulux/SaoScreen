@@ -24,11 +24,14 @@ from pathlib import Path
 import requests
 import tweepy
 from dotenv import load_dotenv
+from PIL import Image, ImageChops, ImageStat
 
 BASE_DIR = Path(__file__).resolve().parent
 SCREEN_DIR = BASE_DIR / "screen"
 CHARACTER_DIR = BASE_DIR / "caracter"
 LAST_SEEN_FILE = BASE_DIR / "last_seen_id.txt"
+LAST_BIO_FILE = BASE_DIR / "last_bio.txt"
+LAST_POSTED_FILE = BASE_DIR / "last_posted.txt"
 
 MEDIA_UPLOAD_URL = "https://api.x.com/2/media/upload"
 HASHTAG = "#mysaocharacter"
@@ -49,6 +52,8 @@ SEASONS = [
     (6, 110, 110, "Progressive - Aria of a Starless Night"),
 ]
 LAST_FOLDER = SEASONS[-1][2]
+# Seasons the bot never posts (their screenshots stay on disk).
+SKIPPED_SEASONS = {5}  # SAO Alternative: Gun Gale Online
 
 
 # --------------------------------------------------------------------------- #
@@ -122,11 +127,14 @@ class XBot:
         return resp.data["id"]
 
     def update_bio(self, description):
+        """True if X accepted the new bio."""
         try:
             self.api_v1.update_profile(description=description)
+            return True
         except tweepy.TweepyException as exc:
             # Profile update is a v1.1 endpoint that some API tiers don't include.
             print(f"Warning: could not update bio ({exc})")
+            return False
 
     def whoami(self):
         me = self.client.get_me().data
@@ -205,18 +213,25 @@ class TwikitBot:
         return self._run(go())
 
     def update_bio(self, description):
+        """True if X accepted the new bio."""
         # twikit has no helper for this: call the endpoint the website itself uses.
         async def go():
             # pylint: disable=protected-access
             headers = dict(self.client._base_headers)
             headers["content-type"] = "application/x-www-form-urlencoded"
-            await self.client.post(
+            data, _ = await self.client.post(
                 self.PROFILE_URL, data={"description": description}, headers=headers
             )
+            return data
         try:
-            self._run(go())
+            data = self._run(go())
         except Exception as exc:  # pylint: disable=broad-except
             print(f"Warning: could not update bio ({exc})")
+            return False
+        if not isinstance(data, dict) or data.get("description") != description:
+            print(f"Warning: bio not updated, X answered: {str(data)[:200]}")
+            return False
+        return True
 
     def whoami(self):
         # Raw settings request: twikit's User parsing breaks on X's current data.
@@ -279,15 +294,26 @@ def current_image(st):
     return images[following[0]] if following else None
 
 
+def postable_folder(e):
+    """e, or the next folder that isn't in SKIPPED_SEASONS (wrapping after the last)."""
+    for _ in range(LAST_FOLDER):
+        if e > LAST_FOLDER:
+            e = 1
+        if season_of(e)[0] not in SKIPPED_SEASONS:
+            return e
+        e += 1
+    sys.exit("Every season is in SKIPPED_SEASONS")
+
+
 def next_state(st):
     """Next screenshot. Missing numbers are skipped (ep2 has no 121); after the
-    last image of a folder, go to the next folder; after the last one, start over."""
+    last image of a folder, go to the next folder; after the last one, start over.
+    Folders of SKIPPED_SEASONS are jumped over."""
     images = folder_images(st["e"])
     following = sorted(n for n in images if n > st["i"])
-    if following:
+    if following and season_of(st["e"])[0] not in SKIPPED_SEASONS:
         return {"i": following[0], "e": st["e"]}
-    e = st["e"] + 1
-    return {"i": 0, "e": e if e <= LAST_FOLDER else 1}
+    return {"i": 0, "e": postable_folder(st["e"] + 1)}
 
 
 def bio_for(st):
@@ -295,15 +321,104 @@ def bio_for(st):
 
 
 # --------------------------------------------------------------------------- #
+# Image check: skip screenshots where nothing can be seen
+# --------------------------------------------------------------------------- #
+
+def _percentile(hist, total, fraction):
+    target, seen = total * fraction, 0
+    for value, count in enumerate(hist):
+        seen += count
+        if seen >= target:
+            return value
+    return 255
+
+
+DUPLICATE_DIFF = 1.0  # mean pixel difference (0-255) on 64x36 grey thumbnails
+
+
+def _gray(path):
+    """Small greyscale version of a screenshot (raises if it can't be decoded)."""
+    with Image.open(path) as im:
+        if im.format == "JPEG":
+            im.draft("L", (480, 270))
+        im = im.convert("L")
+        im.thumbnail((480, 270))
+        return im
+
+
+def _tiny(gray):
+    return gray.resize((64, 36))
+
+
+def last_posted_tiny():
+    """Thumbnail of the last screenshot actually posted, if it is still there."""
+    if not LAST_POSTED_FILE.is_file():
+        return None
+    path = BASE_DIR / LAST_POSTED_FILE.read_text().strip()
+    try:
+        return _tiny(_gray(path))
+    except (OSError, ValueError):
+        return None
+
+
+def image_problem(path, previous=None):
+    """Why a screenshot is not worth posting, or None if it is fine.
+
+    Thresholds were tuned by looking at samples of the 29,491 screenshots:
+    - corrompu: the file can't be decoded (8 files, the upload would fail forever)
+    - noir: the brightest pixels are still black (p99 < 20)
+    - blanc / uni: almost every pixel has the same value (p99 - p1 < 15)
+    and in both cases no small detail stands out (p99.9 - p0.1 < 80): a small
+    title card ("SAO will return"), a HUD or a lone object on black is kept.
+    Dark scenes that are still readable (night, title cards on black) are kept.
+    - doublon: about 99.6% identical to `previous`, the thumbnail of the last
+      posted screenshot (a still shot captured several times).
+    """
+    try:
+        gray = _gray(path)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return "corrompu"
+    hist = gray.histogram()
+    total = sum(hist)
+    p1, p99 = _percentile(hist, total, 0.01), _percentile(hist, total, 0.99)
+    if _percentile(hist, total, 0.999) - _percentile(hist, total, 0.001) < 80:
+        if p99 < 20:
+            return "noir"
+        if p99 - p1 < 15:
+            return "blanc" if p1 > 200 else "uni"
+    if previous is not None:
+        diff = ImageStat.Stat(ImageChops.difference(_tiny(gray), previous)).mean[0]
+        if diff < DUPLICATE_DIFF:
+            return "doublon"
+    return None
+
+
+def next_postable(st, previous=None, max_skips=500):
+    """(state, path) of the next screenshot worth posting, from st on.
+    `previous`: thumbnail of the last posted screenshot, to skip duplicates.
+    Prints the skipped ones."""
+    for _ in range(max_skips):
+        if season_of(st["e"])[0] in SKIPPED_SEASONS:  # e.g. state set by hand
+            st = {"i": 0, "e": postable_folder(st["e"])}
+        path = current_image(st)
+        if path is None:  # empty or missing folder: move on
+            st = next_state({"i": 10**9, "e": st["e"]})
+            continue
+        st = {"i": int(path.stem), "e": st["e"]}
+        problem = image_problem(path, previous)
+        if problem is None:
+            return st, path
+        print(f"Skipping {path.relative_to(BASE_DIR)} ({problem})")
+        st = next_state(st)
+    sys.exit(f"No postable screenshot found after {max_skips} tries")
+
+
+# --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
 
 def cmd_post(args):
-    st = load_state()
-    path = current_image(st)
-    if path is None:
-        sys.exit(f"No screenshot from number {st['i']} in {SCREEN_DIR / f'ep{st["e"]}'}")
-    st["i"] = int(path.stem)
+    st, path = next_postable(load_state(), last_posted_tiny())
     season, ep, _ = season_of(st["e"])
 
     print(f"Posting {path.relative_to(BASE_DIR)} (S{season} E{ep})")
@@ -313,10 +428,16 @@ def cmd_post(args):
     bot = make_bot()
     tweet_id = bot.tweet(image=path)
     print(f"Posted tweet {tweet_id}")
+    LAST_POSTED_FILE.write_text(str(path.relative_to(BASE_DIR)))
 
-    # Bio only changes with the episode: avoid an extra API call every 30 min.
-    if st["i"] == 0 or args.bio:
-        bot.update_bio(bio_for(st))
+    # Bio only changes with the episode: avoid an extra call every 30 min.
+    # Compared with the last bio X accepted (an episode's image 0 may be skipped),
+    # so a failed update is retried at the next post.
+    bio = bio_for(st)
+    last_bio = LAST_BIO_FILE.read_text() if LAST_BIO_FILE.is_file() else ""
+    if (bio != last_bio or args.bio) and bot.update_bio(bio):
+        print(f"Bio updated: {season_of(st['e'])[2]}")
+        LAST_BIO_FILE.write_text(bio)
 
     save_state(next_state(st))
 
@@ -350,9 +471,9 @@ def cmd_reply(args):
 def cmd_status(_args):
     st = load_state()
     season, ep, _ = season_of(st["e"])
-    path = current_image(st)
     print(f"Season {season} - Ep {ep} (folder ep{st['e']}, image {st['i']})")
-    print(f"Next file: {path or 'MISSING'}")
+    _, path = next_postable(st, last_posted_tiny())
+    print(f"Next post: {path}")
     print(f"Bio: {bio_for(st)} ({len(bio_for(st))}/160 chars)")
 
 
