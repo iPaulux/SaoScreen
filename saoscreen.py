@@ -36,13 +36,19 @@ HASHTAG = "#mysaocharacter"
 BIO_SUFFIX = "(Probably Spoil and NSFW) | Dev by @CallMePaulux"
 BIO_PREFIX = "Screenshots of SAO anime every 30 minutes in order. Currently on : "
 
-# Global episode index (e) at which each season ends -> (season before, season after)
-SEASON_BREAKS = {
-    (26, 1): 2,
-    (50, 2): 3,
-    (97, 3): 4,
-    (98, 4): 5,
-}
+IMAGE_EXTS = (".jpg", ".png")
+
+# Which screen/ep<e> folders belong to each season, and how the bio names it.
+# (season, first folder, last folder, label; {ep} = episode number inside the season)
+SEASONS = [
+    (1, 1, 25, "Saison 1 - Ep {ep}"),
+    (2, 26, 49, "Saison 2 - Ep {ep}"),
+    (3, 50, 96, "Saison Alicization - Ep {ep}"),
+    (4, 97, 97, "Ordinal Scale - Extra Movie"),
+    (5, 98, 109, "SAO Alternative: Gun Gale Online - Ep {ep}"),
+    (6, 110, 110, "Progressive - Aria of a Starless Night"),
+]
+LAST_FOLDER = SEASONS[-1][2]
 
 
 # --------------------------------------------------------------------------- #
@@ -230,52 +236,62 @@ def write_int(name, value):
     (BASE_DIR / name).write_text(str(value))
 
 
+def season_of(e):
+    """(season, episode inside the season, bio label) for screen folder ep<e>."""
+    for season, first, last, label in SEASONS:
+        if first <= e <= last:
+            ep = e - first + 1
+            return season, ep, label.format(ep=ep)
+    sys.exit(f"Folder ep{e} is not in SEASONS")
+
+
 def load_state():
+    # variableEP/variableS are derived from e, they are only written for reference.
     return {
-        "i": read_int("variableI.txt"),    # screenshot index inside the episode folder
-        "e": read_int("variableE.txt"),    # global episode folder (screen/ep<e>)
-        "ep": read_int("variableEP.txt"),  # episode number inside the season
-        "s": read_int("variableS.txt"),    # season
+        "i": read_int("variableI.txt"),  # screenshot number inside the episode folder
+        "e": read_int("variableE.txt"),  # episode folder (screen/ep<e>)
     }
 
 
 def save_state(st):
+    season, ep, _ = season_of(st["e"])
     write_int("variableI.txt", st["i"])
     write_int("variableE.txt", st["e"])
-    write_int("variableEP.txt", st["ep"])
-    write_int("variableS.txt", st["s"])
+    write_int("variableEP.txt", ep)
+    write_int("variableS.txt", season)
 
 
-def screen_path(e, i):
-    return SCREEN_DIR / f"ep{e}" / f"{i}.jpg"
+def folder_images(e):
+    """{number: path} of the screenshots in screen/ep<e>, .jpg or .png."""
+    folder = SCREEN_DIR / f"ep{e}"
+    if not folder.is_dir():
+        return {}
+    return {
+        int(f.stem): f for f in folder.iterdir()
+        if f.suffix.lower() in IMAGE_EXTS and f.stem.isdigit()
+    }
+
+
+def current_image(st):
+    """Path of the screenshot to post: number i, or the next one if i is missing."""
+    images = folder_images(st["e"])
+    following = sorted(n for n in images if n >= st["i"])
+    return images[following[0]] if following else None
 
 
 def next_state(st):
-    st = dict(st)
-    if screen_path(st["e"], st["i"] + 1).is_file():
-        st["i"] += 1
-    else:
-        st["i"] = 0
-        st["e"] += 1
-        st["ep"] += 1
-    new_season = SEASON_BREAKS.get((st["e"], st["s"]))
-    if new_season:
-        st["s"] = new_season
-        st["ep"] = 1
-    return st
+    """Next screenshot. Missing numbers are skipped (ep2 has no 121); after the
+    last image of a folder, go to the next folder; after the last one, start over."""
+    images = folder_images(st["e"])
+    following = sorted(n for n in images if n > st["i"])
+    if following:
+        return {"i": following[0], "e": st["e"]}
+    e = st["e"] + 1
+    return {"i": 0, "e": e if e <= LAST_FOLDER else 1}
 
 
 def bio_for(st):
-    s, ep = st["s"], st["ep"]
-    if s == 3:
-        current = f"Saison Alicization - Ep {ep}"
-    elif s == 4:
-        current = "Ordinal Scale - Extra Movie"
-    elif s == 5:
-        current = "Progressive - Aria of a Starless Night"
-    else:
-        current = f"Saison {s} - Ep {ep}"
-    return f"{BIO_PREFIX}{current} {BIO_SUFFIX}"
+    return f"{BIO_PREFIX}{season_of(st['e'])[2]} {BIO_SUFFIX}"
 
 
 # --------------------------------------------------------------------------- #
@@ -284,11 +300,13 @@ def bio_for(st):
 
 def cmd_post(args):
     st = load_state()
-    path = screen_path(st["e"], st["i"])
-    if not path.is_file():
-        sys.exit(f"Screenshot not found: {path}")
+    path = current_image(st)
+    if path is None:
+        sys.exit(f"No screenshot from number {st['i']} in {SCREEN_DIR / f'ep{st["e"]}'}")
+    st["i"] = int(path.stem)
+    season, ep, _ = season_of(st["e"])
 
-    print(f"Posting {path.relative_to(BASE_DIR)} (S{st['s']} E{st['ep']})")
+    print(f"Posting {path.relative_to(BASE_DIR)} (S{season} E{ep})")
     if args.dry_run:
         return
 
@@ -331,10 +349,11 @@ def cmd_reply(args):
 
 def cmd_status(_args):
     st = load_state()
-    path = screen_path(st["e"], st["i"])
-    print(f"Season {st['s']} - Ep {st['ep']} (folder ep{st['e']}, image {st['i']})")
-    print(f"Next file: {path} {'(OK)' if path.is_file() else '(MISSING)'}")
-    print(f"Bio: {bio_for(st)}")
+    season, ep, _ = season_of(st["e"])
+    path = current_image(st)
+    print(f"Season {season} - Ep {ep} (folder ep{st['e']}, image {st['i']})")
+    print(f"Next file: {path or 'MISSING'}")
+    print(f"Bio: {bio_for(st)} ({len(bio_for(st))}/160 chars)")
 
 
 def cmd_whoami(_args):
